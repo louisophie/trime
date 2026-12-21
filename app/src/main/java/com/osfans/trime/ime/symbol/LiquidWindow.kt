@@ -24,6 +24,7 @@ import com.osfans.trime.data.theme.KeyActionManager
 import com.osfans.trime.data.theme.LiquidData
 import com.osfans.trime.data.theme.ThemeScope
 import com.osfans.trime.data.theme.model.LiquidKeyboard
+import com.osfans.trime.ime.broadcast.InputBroadcastReceiver
 import com.osfans.trime.ime.core.TrimeInputMethodService
 import com.osfans.trime.ime.keyboard.CommonKeyboardActionListener
 import com.osfans.trime.ime.keyboard.KeyboardWindow
@@ -42,7 +43,8 @@ sealed interface LiquidSegment {
 
 class LiquidWindow(di: DI) :
     BoardWindow.BarBoardWindow(di),
-    ResidentWindow {
+    ResidentWindow,
+    InputBroadcastReceiver {
     override val showTitle = false
 
     private val service: TrimeInputMethodService by instance()
@@ -57,6 +59,15 @@ class LiquidWindow(di: DI) :
         private set
     private var currentStay = false
     private var currentDirect = false
+
+    /**
+     * Set when a symbol code (e.g. '/fh') left an open composition while
+     * ascii_mode had been temporarily turned off for it. Turning ascii_mode
+     * back on right away would wipe the symbol candidates, so it is restored
+     * once the composition ends (candidate picked or input cleared).
+     */
+    @Volatile
+    private var pendingAsciiModeRestore = false
 
     private val adapter by lazy {
         LiquidAdapter(
@@ -182,9 +193,13 @@ class LiquidWindow(di: DI) :
         // Items without a label fall back to their display text.
         val input = symbol.ifEmpty { return }
         rime.launchOnReady {
-            val (isAsciiMode, isAsciiPunch) = it.statusCached.run { isAsciiMode to isAsciiPunct }
+            val (isAsciiMode, isAsciiPunct) = it.statusCached.run {
+                // A previous symbol code may still be waiting to restore ascii_mode.
+                (isAsciiMode || pendingAsciiModeRestore) to isAsciiPunct
+            }
+            pendingAsciiModeRestore = false
             if (isAsciiMode) it.setRuntimeOption("ascii_mode", false)
-            if (isAsciiPunch) it.setRuntimeOption("ascii_punch", false)
+            if (isAsciiPunct) it.setRuntimeOption("ascii_punct", false)
             it.clearComposition()
             if (currentDirect || ('{' in input && '}' in input)) {
                 // Direct-commit tabs, or mixed text and key events
@@ -205,12 +220,32 @@ class LiquidWindow(di: DI) :
             } else {
                 it.simulateKeySequence(input)
             }
-            if (isAsciiMode) it.setRuntimeOption("ascii_mode", true)
-            if (isAsciiPunch) it.setRuntimeOption("ascii_punch", true)
+            if (isAsciiMode) {
+                if (it.getRawInput().isEmpty()) {
+                    it.setRuntimeOption("ascii_mode", true)
+                } else {
+                    pendingAsciiModeRestore = true
+                }
+            }
+            if (isAsciiPunct) it.setRuntimeOption("ascii_punct", true)
             if (!currentStay) {
                 ContextCompat.getMainExecutor(service).execute {
                     windowManager.attachWindow(KeyboardWindow)
                 }
+            }
+        }
+    }
+
+    override fun onKeyAppearanceUpdate(
+        composing: Boolean,
+        menu: Boolean,
+        paging: Boolean,
+    ) {
+        if (composing || !pendingAsciiModeRestore) return
+        rime.launchOnReady {
+            if (pendingAsciiModeRestore && it.getRawInput().isEmpty()) {
+                pendingAsciiModeRestore = false
+                if (!it.getRuntimeOption("ascii_mode")) it.setRuntimeOption("ascii_mode", true)
             }
         }
     }
